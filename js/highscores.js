@@ -95,7 +95,9 @@ window.JuoppoHighscores = (() => {
       console.warn('Game Jolt selected but gameId/privateKey missing in config.js; using local scores');
       return;
     }
-    if (want === 'server' || want === 'auto') {
+    // static hosts (GitHub Pages) have no score server at a relative URL
+    const staticHost = /\.github\.io$/.test(location.hostname) && !/^https?:/.test(serverUrl);
+    if (want === 'server' || (want === 'auto' && !staticHost)) {
       try { await server.top(); active = server; return; }
       catch (e) { if (want === 'server') console.warn('score server not reachable, using local scores', e); }
     }

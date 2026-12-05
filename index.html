@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html lang="fi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Juoppo-Siili</title>
+<link rel="icon" href="assets/icon.png">
+<style>
+  html, body { margin: 0; height: 100%; background: #000; overflow: hidden; }
+  #wrap { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center; }
+  canvas {
+    /* 640x480 game scaled to fit, keeping the 4:3 shape and crisp pixels */
+    width: min(100vw, calc(100vh * 4 / 3));
+    height: min(100vh, calc(100vw * 3 / 4));
+    image-rendering: pixelated;
+    image-rendering: crisp-edges;
+    outline: none;
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="640" height="480" tabindex="0"></canvas></div>
+<script src="js/config.js"></script>
+<script src="js/levels.js"></script>
+<script src="js/md5.js"></script>
+<script src="js/highscores.js"></script>
+<script src="js/game.js"></script>
+</body>
+</html>

@@ -236,7 +236,9 @@
     textCache.set(key, c);
     return c;
   }
-  function text(str, x, y, color, size = 24, align = 'left') {
+  // fine: keep the position's fraction (snapped to canvas pixels) instead of
+  // rounding to game pixels, so text stays glued to a smoothly moving sprite
+  function text(str, x, y, color, size = 24, align = 'left', fine = false) {
     // classic: 1-bit text at the original 640x480 resolution (blocky, like
     // SDL_ttf). modern: same font and look, rendered at 2x so it's sharper.
     const k = modern ? RES : 1;
@@ -244,7 +246,8 @@
     const tw = c.textW / k;
     let dx = align === 'center' ? x - tw / 2 : align === 'right' ? x - tw : x;
     if (tw < W - 8) dx = Math.max(4, Math.min(W - 4 - tw, dx));   // never run off the screen
-    ctx.drawImage(c, snap(Math.round(dx) - 2 / k), snap(Math.round(y) - 2 / k), c.width / k, c.height / k);
+    if (!fine) { dx = Math.round(dx); y = Math.round(y); }
+    ctx.drawImage(c, snap(dx - 2 / k), snap(y - 2 / k), c.width / k, c.height / k);
   }
 
   // ---------------------------------------------------------------- game state
@@ -262,6 +265,11 @@
   let glue = 0, cigar = 0, shroom = 0, meth = 0;   // effect timers
   let cause = 0;           // 0 sober, 1 plasma, 2 fell, 3 bad syringe
   let camX = 0, camY = 0;
+  // Rendering runs at the display's refresh rate, logic stays at 50 ticks/s.
+  // Frames between ticks are drawn between the previous and current tick's
+  // positions. camB* = camera before the glue shake, prevCam* = last tick's.
+  let camBX = 0, camBY = 0, prevCamX = 0, prevCamY = 0;
+  let playReady = false;   // a play tick has run since resetLevel
   let spawnType = 0;
   let randColor = '#000';
   let cannonHeard = false;
@@ -275,7 +283,8 @@
   const tiles = [];        // tiles[col][row]
 
   function add(type, x, y, vx, vy) {                            // 0x403580
-    objs.push({ type, x, y, vx, vy, kind: 0, anim: 0, age: 0, fresh: true });
+    // px/py: position at the previous tick, for drawing between ticks
+    objs.push({ type, x, y, vx, vy, kind: 0, anim: 0, age: 0, fresh: true, px: x, py: y });
   }
 
   function resetLevel() {                                       // 0x4036b0
@@ -283,6 +292,7 @@
     frame = 0; score = 0; meter = 15;
     glue = cigar = shroom = meth = 0; cause = 0;
     speed = 0; popups = []; mood = { band: -1, str: '', t: 0 };
+    playReady = false;
     for (let c = 0; c < COLS; c++) {
       tiles[c] = [];
       for (let r = 0; r < ROWS; r++) tiles[c][r] = LEVEL.TILES[r][c];
@@ -306,6 +316,8 @@
 
   // ---------------------------------------------------------------- update (state 1)
   function updatePlay() {
+    for (const o of objs) { o.px = o.x; o.py = o.y; }
+    prevCamX = camBX; prevCamY = camBY;
     // timers & score (0x40170d)
     if (meter > 0 && frame % 25 === 0) meter--;
     if (meter > 100) meter = 100;
@@ -383,7 +395,10 @@
     objs = objs.filter(o => o.type !== 0);
     if (cannonHeard) { play('pum', 0.45); cannonHeard = false; }
 
+    camBX = camX; camBY = camY;
+    if (frame === 0) { prevCamX = camBX; prevCamY = camBY; }     // new game: no sweep from the old camera
     if (glue > 0) { camX += rnd(16) - 8; camY += rnd(16) - 8; }   // glue: shaky screen
+    playReady = true;
   }
 
   function updatePlayer(o) {
@@ -480,9 +495,7 @@
     else if (o.kind === 1) o.kind = 3;
     else if (o.kind === 2) o.kind = 4;
 
-    const target = dir * 5, acc = m.ground ? 1.25 : 0.8;
-    if (m.vx < target) m.vx = Math.min(target, m.vx + acc);
-    else if (m.vx > target) m.vx = Math.max(target, m.vx - acc);
+    m.vx = dir * 5;                                              // instant start/stop, like classic
 
     // jump: buffered press + coyote time; short press = short hop
     if (pressed('jump')) m.buffer = BUFFER; else if (m.buffer > 0) m.buffer--;
@@ -567,64 +580,87 @@
   }
 
   // ---------------------------------------------------------------- draw (state 1)
-  function drawPlay() {
+  // The 2006 game drew once per tick, and drawing also advanced animations.
+  // That per-tick part is animatePlay (called from tick, same order and
+  // timing as before). renderPlay only draws, so it can run on every display
+  // frame. `a` (0..1) is how far we are from the previous tick to the current one.
+  function animatePlay() {
     if (frame % 2 === 0) randColor = `rgb(${rnd(255)},0,${rnd(255)})`;
+    for (const o of objs) {
+      o.drawAnim = o.anim;                 // the frame the old draw would have shown
+      switch (o.kind) {
+        case 1: case 2: case 21:
+          if (frame % 2 === 0) o.anim++;
+          if (o.anim >= 3) o.anim = 0;
+          break;
+        case 5:
+          if (frame % 3 === 0) o.anim++;
+          if (o.anim >= 3) o.anim = 0;
+          break;
+        case 10:
+          if (frame % 4 === 0) o.anim++;
+          break;
+      }
+    }
+    if (modern) {
+      if (objs.some(o => o.type === 1)) updateMood();
+      for (const p of popups) { p.drawT = p.t; p.t++; }
+      popups = popups.filter(p => p.t < 75);
+    }
+  }
+
+  function renderPlay(a, ticks) {
+    const lerp = (p, c) => p + (c - p) * a;
+    // camera snapped to canvas pixels so the tiles and sprites move together
+    const cx = snap(lerp(prevCamX, camBX) + camX - camBX);
+    const cy = snap(lerp(prevCamY, camBY) + camY - camBY);
     if (shroom > 0) { ctx.fillStyle = randColor; ctx.fillRect(0, 0, W, H); }
     else blit(IMG.tausta, 0, 0);
 
     for (let r = 0; r < ROWS; r++)
       for (let c = 0; c < COLS; c++) {
         const t = tiles[c][r];
-        const dx = c * 32 - camX, dy = r * 32 - camY;
+        const dx = c * 32 - cx, dy = r * 32 - cy;
         if (dx <= -32 || dx >= W || dy <= -32 || dy >= H) continue;
         if (t > 0 && t < 11) drawPart(IMG.tiilet, (t - 1) * 32, 0, 32, 32, dx, dy);
         else if (t > 10) drawPart(IMG.koristeet, (t - 11) * 32, 0, 32, 32, dx, dy);
       }
 
+    let pl = null, plx = 0, ply = 0;
     for (const o of objs) {
-      const x = o.x - camX, y = o.y - camY;
-      if (o.type === 1 && !modern) {
-        if (meter >= 0 && meter < 10) text('ÄKKIÄ LISÄÄ', x - 32, y - 24, YELLOW);
-        if (meter >= 50 && meter < 80) text('ASIAMEININKI!', x - 64, y - 24, YELLOW);
-        if (meter >= 80) text('UUJEA!', x - 16, y - 24, YELLOW);
+      const x = lerp(o.px, o.x) - cx, y = lerp(o.py, o.y) - cy;
+      const an = o.drawAnim ?? o.anim;
+      if (o.type === 1) {
+        pl = o; plx = x; ply = y;
+        if (!modern) {
+          if (meter >= 0 && meter < 10) text('ÄKKIÄ LISÄÄ', x - 32, y - 24, YELLOW, 24, 'left', true);
+          if (meter >= 50 && meter < 80) text('ASIAMEININKI!', x - 64, y - 24, YELLOW, 24, 'left', true);
+          if (meter >= 80) text('UUJEA!', x - 16, y - 24, YELLOW, 24, 'left', true);
+        }
       }
 
       switch (o.kind) {
         case 1: case 2:
-          drawPart(o.kind === 1 ? IMG.siilivasen : IMG.siilioikea, o.anim * 32, 0, 32, 32, x, y);
-          if (frame % 2 === 0) o.anim++;
-          if (o.anim >= 3) o.anim = 0;
+          drawPart(o.kind === 1 ? IMG.siilivasen : IMG.siilioikea, an * 32, 0, 32, 32, x, y);
           break;
         case 3: drawPart(IMG.siilivasen, 0, 0, 32, 32, x, y); break;
         case 4: drawPart(IMG.siilioikea, 0, 0, 32, 32, x, y); break;
-        case 5:
-          drawPart(IMG.plasma, o.anim * 16, 0, 16, 16, x, y);
-          if (frame % 3 === 0) o.anim++;
-          if (o.anim >= 3) o.anim = 0;
-          break;
+        case 5: drawPart(IMG.plasma, an * 16, 0, 16, 16, x, y); break;
         case 6: case 7: case 8: case 9:
-          if (modern) drawCannonModern(o, x, y);
+          if (modern) drawCannonModern(o, x, y, a);
           else drawPart(IMG.tykki, (o.kind - 6) * 32, 0, 32, 32, x, y);
           break;
-        case 10:
-          drawPart(IMG.rajahdys, o.anim * 32, 0, 32, 32, x, y);
-          if (frame % 4 === 0) o.anim++;
-          break;
-        case 21:
-          drawPart(IMG.savu, o.anim * 32, 0, 32, 32, x, y);
-          if (frame % 2 === 0) o.anim++;
-          if (o.anim >= 3) o.anim = 0;
-          break;
+        case 10: drawPart(IMG.rajahdys, an * 32, 0, 32, 32, x, y); break;
+        case 21: drawPart(IMG.savu, an * 32, 0, 32, 32, x, y); break;
         default:
           if (ITEM_IMG[o.kind]) blit(IMG[ITEM_IMG[o.kind]], x, y);
       }
     }
 
     if (modern) {
-      if (speed > 0) drawHaze(); else hazeOn = false;
-      const pl = objs.find(o => o.type === 1);
-      if (pl) drawMood(pl.x - camX, pl.y - camY);
-      drawPopups();
+      if (speed > 0) drawHaze(a, ticks); else hazeOn = false;
+      if (pl && mood.show) textOnScreen(mood.str, plx + 16, ply - 24, YELLOW);
+      drawPopups(a, cx, cy);
     }
     if (meth > 0) {                                              // methanol: blind
       ctx.fillStyle = '#000'; ctx.fillRect(0, 0, W, H);
@@ -649,9 +685,9 @@
     const k = modern ? RES : 1;
     const w = renderText(str, color, 24 * k).textW / k;
     cx = Math.max(6 + w / 2, Math.min(600 - w / 2, cx));
-    text(str, cx, y, color, 24, 'center');
+    text(str, cx, y, color, 24, 'center', true);
   }
-  function drawMood(x, y) {
+  function updateMood() {
     const band = MOODS.findIndex(b => meter >= b[0] && meter < b[1]);
     if (band !== mood.band || (band >= 0 && MOODS[band][2] && mood.t >= 400)) {
       const list = band >= 0 ? MOODS[band][3] : [];
@@ -660,35 +696,34 @@
       mood = { band, str, t: 0 };
     }
     mood.t++;
-    if (band < 0 || (!MOODS[band][2] && mood.t > 150)) return;
-    textOnScreen(mood.str, x + 16, y - 24, YELLOW);
+    mood.show = !(band < 0 || (!MOODS[band][2] && mood.t > 150));
   }
-  function drawPopups() {
+  function drawPopups(a, cx, cy) {
     for (const p of popups) {
-      const k = p.t / 75;
-      ctx.globalAlpha = k < 0.7 ? 1 : 1 - (k - 0.7) / 0.3;
-      textOnScreen(p.str, p.x - camX, p.y - camY - 30 * Math.sqrt(k) - 48, p.color);
-      p.t++;
+      const k = Math.max(0, (p.drawT ?? p.t) - 1 + a) / 75;
+      ctx.globalAlpha = k < 0.7 ? 1 : Math.max(0, 1 - (k - 0.7) / 0.3);
+      textOnScreen(p.str, p.x - cx, p.y - cy - 30 * Math.sqrt(k) - 48, p.color);
     }
     ctx.globalAlpha = 1;
-    popups = popups.filter(p => p.t < 75);
   }
   // VAUHTI: previous frames linger on screen (motion trails) plus a pulsing tint
   const haze = document.createElement('canvas');
   const hctx = haze.getContext('2d');
   let hazeOn = false;
-  function drawHaze() {
+  function drawHaze(a, ticks) {
     if (haze.width !== canvas.width) { haze.width = canvas.width; haze.height = canvas.height; }
     const fade = Math.min(1, speed / 50);        // trails fade out at the end
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-    if (hazeOn) { ctx.globalAlpha = 0.6 * fade; ctx.drawImage(haze, 0, 0); }
+    // the trail kept 60 % of the last picture per tick; with more frames than
+    // ticks each frame keeps less, so the trails last as long as before
+    if (hazeOn) { ctx.globalAlpha = Math.pow(0.6 * fade, ticks); ctx.drawImage(haze, 0, 0); }
     ctx.globalAlpha = 1;
     hctx.clearRect(0, 0, haze.width, haze.height);
     hctx.drawImage(canvas, 0, 0);
     hazeOn = true;
     ctx.restore();
-    const pulse = 0.5 + 0.5 * Math.sin(frame / 6);
+    const pulse = 0.5 + 0.5 * Math.sin((frame - 2 + a) / 6);
     const g = ctx.createRadialGradient(W / 2, H / 2, 120, W / 2, H / 2, 420);
     g.addColorStop(0, `rgba(120,255,240,${0.04 * fade})`);
     g.addColorStop(1, `rgba(255,80,220,${(0.18 + 0.12 * pulse) * fade})`);
@@ -699,12 +734,14 @@
   const MUZZLE = { 6: [14, 16], 7: [16, 14], 8: [18, 16], 9: [16, 18] };
   const RECOIL = { 6: [-1, 0], 7: [0, -1], 8: [1, 0], 9: [0, 1] };
   const CHARGE = 45;         // frames of warning (0.9 s)
-  function drawCannonModern(o, x, y) {
+  function drawCannonModern(o, x, y, a) {
     const kind = o.kind;
-    const since = o.since === undefined ? 99 : o.since, until = o.cd === undefined ? 999 : o.cd;
+    // the timers count whole ticks; smooth them out between ticks
+    const since = o.since === undefined ? 99 : Math.max(0, o.since - 1 + a);
+    const until = o.cd === undefined ? 999 : o.cd + 1 - a;
     const kick = since < 6 ? 3 * (1 - since / 6) : 0;
     const [rx, ry] = RECOIL[kind];
-    drawPart(IMG.tykki, (kind - 6) * 32, 0, 32, 32, Math.round(x + rx * kick), Math.round(y + ry * kick));
+    drawPart(IMG.tykki, (kind - 6) * 32, 0, 32, 32, x + rx * kick, y + ry * kick);
     const mx = x + MUZZLE[kind][0], my = y + MUZZLE[kind][1];
     ctx.save();
     ctx.globalCompositeOperation = 'lighter';
@@ -852,7 +889,7 @@
   function tick() {
     if (state === 3) drawSplash();
     else if (state === 0) drawTitle();
-    else if (state === 1) { updatePlay(); if (state === 1) drawPlay(); }
+    else if (state === 1) { updatePlay(); if (state === 1) animatePlay(); }
     else drawGameOver();
     if (state === 1) { if (pressed('esc')) { state = 0; } typed.length = 0; }
     frame++;
@@ -861,7 +898,8 @@
   let last = 0, acc = 0, musicFast = false;
   function loop(t) {
     requestAnimationFrame(loop);
-    acc += Math.min(t - last, 200);
+    const dt = Math.max(0, Math.min(t - last, 200));
+    acc += dt;
     last = t;
     let n = 0;
     const fast = state === 1 && speed > 0;
@@ -871,6 +909,9 @@
     }
     const step = fast ? TICK_MS / 1.2 : TICK_MS;
     while (acc >= step && n < 10) { tick(); acc -= step; n++; }
+    // gameplay is drawn on every display frame (100+ fps on fast screens),
+    // between the last two ticks; the menus redraw on ticks as before
+    if (state === 1 && playReady) renderPlay(Math.min(1, acc / step), dt / step);
   }
 
   // ---------------------------------------------------------------- splash / mode select
@@ -1036,7 +1077,7 @@
       get cause() { return cause; },
       player() { const p = objs.find(o => o.type === 1); return p && { x: p.x, y: p.y, m: p.m }; },
       setVel(vx, vy) { const p = objs.find(o => o.type === 1); if (p && p.m) { p.m.vx = vx; p.m.vy = vy; p.m.jumping = vy < 0; } },
-      teleport(x, y) { const p = objs.find(o => o.type === 1); if (p) { p.x = x; p.y = y; if (p.m) { p.m.vx = 0; p.m.vy = 0; } } },
+      teleport(x, y) { const p = objs.find(o => o.type === 1); if (p) { p.x = p.px = x; p.y = p.py = y; if (p.m) { p.m.vx = 0; p.m.vy = 0; } } },
       hs: () => HS && HS.provider,
     };
   }
